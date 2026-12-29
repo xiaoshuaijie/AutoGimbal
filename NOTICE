@@ -1,0 +1,12 @@
+AutoGimbal
+
+Derived from FHU-RoboMaster/Gimbal at 3efd9fca0fa3abc0800faec320fef9a38a8ba5b3
+https://github.com/FHU-RoboMaster/Gimbal
+The model controller credits SCNU-Vanguard/NeckGimbal
+https://github.com/SCNU-Vanguard/NeckGimbal
+
+The upstream projects are distributed under Apache-2.0. See LICENSE.
+
+Changes in this distribution include an independent XRobot module and event
+type, fixed per-axis controller selection, local feedback and kinematics
+helpers, and removal of on-board identification and runtime tuning.

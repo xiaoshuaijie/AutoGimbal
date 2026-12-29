@@ -1,0 +1,31 @@
+name: Module CI
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    uses: xrobot-org/XRobot/.github/workflows/module-ci.yml@v1
+    with:
+      template-args: '[]'
+      sources: |
+        https://raw.githubusercontent.com/FHU-RoboMaster/fhu-modules/main/index.yaml
+
+  control:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: xrobot-org/libxr
+          ref: dev
+          path: libxr
+      - name: Run control tests
+        run: |
+          g++ -std=c++20 -Wall -Wextra -Werror -DLIBXR_DEFAULT_SCALAR=float \
+            -Ilibxr/src/core -Ilibxr/src/utils tests/control_test.cpp -o control_test
+          ./control_test

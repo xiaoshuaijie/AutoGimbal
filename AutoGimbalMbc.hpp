@@ -8,8 +8,6 @@
 #include <algorithm>
 #include <cmath>
 
-#include "AutoGimbalKinematics.hpp"
-
 /**
  * @brief 云台模型补偿控制器：刚体模型补偿、状态反馈与扩张状态观测器（ESO）。
  *        Model-based gimbal controller: rigid-body model compensation, state feedback
@@ -48,10 +46,10 @@
  *   tau = J * a + coupling + gravity + friction
  *   z1 += dt * (a_prev + z2 + 2 wo (w - z1)),  z2 += dt * wo^2 * (w - z1)
  *
- * a_prev 是上一拍限幅后实际施加的加速度。yaw 角速度取 gyro_z / cos(theta)（IMU 在 pitch
- * 架上）。不限幅时 a = ref_ddot + kp e + kd (ref_dot - w) - z2。
- * a_prev is the acceleration actually applied last tick, after the torque clamp. The yaw
- * rate is gyro_z / cos(theta) (IMU on the pitch frame). Without the clamp,
+ * a_prev 是上一拍限幅后实际施加的加速度。两轴反馈均由调用方提供 ZYX 欧拉角速度。
+ * 不限幅时 a = ref_ddot + kp e + kd (ref_dot - w) - z2。
+ * a_prev is the acceleration actually applied last tick, after the torque clamp.
+ * The caller supplies both ZYX Euler rates. Without the clamp,
  * a = ref_ddot + kp e + kd (ref_dot - w) - z2.
  */
 class AutoGimbalMbc
@@ -173,16 +171,15 @@ class AutoGimbalMbc
    * @brief 观测器从当前角速度重新开始，扰动估计清零。
    *        Restart the observers from the current rates with zero disturbance estimates.
    *
-   * @param pit pitch 欧拉角 (rad)。 / Pitch Euler angle (rad).
-   * @param gyro_pit pitch 角速度 (rad/s)。 / Pitch rate (rad/s).
-   * @param gyro_yaw 机体 z 轴角速度 (rad/s)。 / Body z rate (rad/s).
+   * @param pit_rate 俯仰欧拉角速度 (rad/s)。 / Pitch Euler rate (rad/s).
+   * @param yaw_rate 偏航欧拉角速度 (rad/s)。 / Yaw Euler rate (rad/s).
    */
-  void Reset(float pit, float gyro_pit, float gyro_yaw)
+  void Reset(float pit_rate, float yaw_rate)
   {
     terms_ = {};
-    pit_z1_ = gyro_pit;
+    pit_z1_ = pit_rate;
     pit_z2_ = 0.0f;
-    yaw_z1_ = AutoGimbalKinematics::ProjectYawRate(pit, gyro_yaw);
+    yaw_z1_ = yaw_rate;
     yaw_z2_ = 0.0f;
     pit_a_ = 0.0f;
     yaw_a_ = 0.0f;
@@ -200,8 +197,8 @@ class AutoGimbalMbc
    * @param yaw_err yaw 目标减当前角度，已折算到 [-pi, pi) (rad)。
    *                Yaw target minus angle, wrapped to [-pi, pi) (rad).
    * @param pit pitch 欧拉角 (rad)。 / Pitch Euler angle (rad).
-   * @param gyro_pit pitch 角速度 (rad/s)。 / Pitch rate (rad/s).
-   * @param gyro_yaw 机体 z 轴角速度 (rad/s)。 / Body z rate (rad/s).
+   * @param pit_rate 俯仰欧拉角速度 (rad/s)。 / Pitch Euler rate (rad/s).
+   * @param yaw_rate 偏航欧拉角速度 (rad/s)。 / Yaw Euler rate (rad/s).
    * @param pit_joint pitch 关节角，与欧拉角同向 (rad)。
    *                  Pitch joint angle, same direction as the Euler angle (rad).
    * @param yaw_joint_rate yaw 关节角速度，与 yaw 同向 (rad/s)。
@@ -212,31 +209,30 @@ class AutoGimbalMbc
    * @param out_pit pitch 力矩 (N·m)，已限幅。 / Pitch torque (N·m), clamped.
    * @param out_yaw yaw 力矩 (N·m)，已限幅。 / Yaw torque (N·m), clamped.
    */
-  void Step(float dt, float pit_err, float yaw_err, float pit, float gyro_pit,
-            float gyro_yaw, float pit_joint, float yaw_joint_rate, const Reference& ref,
+  void Step(float dt, float pit_err, float yaw_err, float pit, float pit_rate,
+            float yaw_rate, float pit_joint, float yaw_joint_rate, const Reference& ref,
             float gravity, float& out_pit, float& out_yaw)
   {
     dt = std::clamp(dt, MIN_DT, MAX_DT);
-    const float wp = gyro_pit;
-    const float wy = AutoGimbalKinematics::ProjectYawRate(pit, gyro_yaw);
     const float s2 = sinf(2.0f * pit);
     const float c2 = cosf(2.0f * pit);
     const float jy = param_.j_yaw0 + param_.j_yaw_c2 * c2 + param_.j_yaw_s2 * s2;
     const float djy = -2.0f * param_.j_yaw_c2 * s2 + 2.0f * param_.j_yaw_s2 * c2;
 
-    TrackBase(dt, wp, wy, pit_joint, yaw_joint_rate);
+    TrackBase(dt, pit_rate, yaw_rate, pit_joint, yaw_joint_rate);
 
     if (param_.enable_yaw)
     {
-      Observe(yaw_z1_, yaw_z2_, yaw_a_, wy, param_.yaw_wo, dt, param_.yaw_torque_max, jy);
+      Observe(yaw_z1_, yaw_z2_, yaw_a_, yaw_rate, param_.yaw_wo, dt,
+              param_.yaw_torque_max, jy);
       const float wd = std::clamp(param_.yaw_kp / param_.yaw_kd * yaw_err,
                                   -param_.yaw_wmax, param_.yaw_wmax) +
                        ref.yaw_dot;
-      const float fb = param_.yaw_kd * (wd - wy);
+      const float fb = param_.yaw_kd * (wd - yaw_rate);
       yaw_extra_ = Friction(wd - yaw_base_, param_.yaw_b, param_.yaw_tc);
       if (param_.coupling)
       {
-        yaw_extra_ += djy * wp * wy;
+        yaw_extra_ += djy * pit_rate * yaw_rate;
       }
       const float raw = jy * (ref.yaw_ddot + fb - yaw_z2_) + yaw_extra_;
       out_yaw = std::clamp(raw, -param_.yaw_torque_max, param_.yaw_torque_max);
@@ -249,26 +245,27 @@ class AutoGimbalMbc
     else if (param_.pit_yaw_acc != 0.0f)
     {
       // 用选中的 Yaw PID 请求估算加速度，不能使用未下发的 MBC 候选值。
-      const float drag = Friction(wy - yaw_base_, param_.yaw_b, param_.yaw_tc);
-      yaw_a_ = (out_yaw - drag - (param_.coupling ? djy * wp * wy : 0.0f)) / jy;
+      const float drag = Friction(yaw_rate - yaw_base_, param_.yaw_b, param_.yaw_tc);
+      yaw_a_ =
+          (out_yaw - drag - (param_.coupling ? djy * pit_rate * yaw_rate : 0.0f)) / jy;
     }
 
     if (!param_.enable_pit)
     {
       return;
     }
-    Observe(pit_z1_, pit_z2_, pit_a_, wp, param_.pit_wo, dt, param_.pit_torque_max,
+    Observe(pit_z1_, pit_z2_, pit_a_, pit_rate, param_.pit_wo, dt, param_.pit_torque_max,
             param_.j_pit);
     // pitch：交叉项用本拍 yaw 实际施加的角加速度
     // pitch: the cross term uses the yaw acceleration applied this tick
     const float wd = std::clamp(param_.pit_kp / param_.pit_kd * pit_err, -param_.pit_wmax,
                                 param_.pit_wmax) +
                      ref.pit_dot;
-    const float fb = param_.pit_kd * (wd - wp);
+    const float fb = param_.pit_kd * (wd - pit_rate);
     float extra = gravity + Friction(wd - pit_base_, param_.pit_b, param_.pit_tc);
     if (param_.coupling)
     {
-      extra -= 0.5f * djy * wy * wy;
+      extra -= 0.5f * djy * yaw_rate * yaw_rate;
     }
     extra += param_.pit_yaw_acc * yaw_a_;
     const float raw = param_.j_pit * (ref.pit_ddot + fb - pit_z2_) + extra;

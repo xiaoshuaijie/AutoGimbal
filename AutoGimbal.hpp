@@ -531,7 +531,8 @@ class AutoGimbal
       if (stamp == 0) return UINT64_MAX;
       return (last_online_time_ - LibXR::MicrosecondTimestamp(stamp)).ToMicrosecond();
     };
-    const bool imu_finite = std::isfinite(euler_.Pitch()) &&
+    const bool imu_finite = std::isfinite(euler_.Roll()) &&
+                            std::isfinite(euler_.Pitch()) &&
                             std::isfinite(euler_.Yaw()) && std::isfinite(gyro_data_.y());
     const bool valid = motor_feedback_ok_ && std::isfinite(abs_angle_pit_) &&
                        std::isfinite(abs_angle_yaw_) &&
@@ -630,6 +631,8 @@ class AutoGimbal
   void Solve(float& pit_output, float& yaw_output, float target_pit_angle,
              const LibXR::CycleValue<float>& target_yaw_angle, float dt_)
   {
+    const auto rates = AutoGimbalKinematics::ComputeEulerRates(
+        euler_.Roll(), euler_.Pitch(), gyro_data_.y(), gyro_data_.z());
     const float gravity = -pit_lc_ * sinf(euler_.Pitch() + pit_theta_);
     const auto& mbc = mbc_.GetParam();
     const float pit_error = target_pit_angle - euler_.Pitch();
@@ -642,15 +645,14 @@ class AutoGimbal
           target_pit_omega, last_pit_omega_, target_pit_ddot_, has_analytic_accel_, dt_,
           j_pit_);
       const float prev_integral = pid_pit_omega_.GetIntegralError();
-      const float fb_pit =
-          pid_pit_omega_.Calculate(target_pit_omega, gyro_data_.y(), dt_);
+      const float fb_pit = pid_pit_omega_.Calculate(target_pit_omega, rates.pitch, dt_);
       pit_output = AutoGimbalKinematics::ApplyDriverAntiWindup(
           pid_pit_omega_, prev_integral, ff_pit + fb_pit + gravity);
       last_pit_omega_ = target_pit_omega;
     }
     if (!mbc.enable_yaw)
     {
-      yaw_output = SolveYawPid(yaw_error, dt_);
+      yaw_output = SolveYawPid(yaw_error, rates.yaw, dt_);
     }
     if (!mbc.enable_pit && !mbc.enable_yaw)
     {
@@ -659,7 +661,7 @@ class AutoGimbal
 
     if (!mbc_ready_)
     {
-      mbc_.Reset(euler_.Pitch(), gyro_data_.y(), gyro_data_.z());
+      mbc_.Reset(rates.pitch, rates.yaw);
       mbc_ready_ = true;
     }
     const AutoGimbalMbc::Reference ref{.pit_dot = target_pit_dot_,
@@ -667,12 +669,12 @@ class AutoGimbal
                                        .yaw_dot = target_yaw_dot_,
                                        .yaw_ddot = target_yaw_ddot_};
     // Step 仅更新启用的轴，保留另一轴的 PID 输出。重力只补偿一次。
-    mbc_.Step(dt_, pit_error, yaw_error, euler_.Pitch(), gyro_data_.y(), gyro_data_.z(),
+    mbc_.Step(dt_, pit_error, yaw_error, euler_.Pitch(), rates.pitch, rates.yaw,
               reverse_flag_ * abs_angle_pit_, motor_yaw_feedback_.omega, ref, gravity,
               pit_output, yaw_output);
   }
 
-  float SolveYawPid(float yaw_error, float dt_)
+  float SolveYawPid(float yaw_error, float yaw_rate, float dt_)
   {
 #if GIMBAL_YAW_OMEGA_TEST
     // 单独测试速度环，忽略角度环和前馈。仅允许在线手动常规模式。
@@ -709,8 +711,6 @@ class AutoGimbal
                              has_analytic_accel_, dt_, j_yaw_) +
                          motor_yaw_feedback_.omega * yaw_k_;
 #endif
-    const float yaw_rate =
-        AutoGimbalKinematics::ProjectYawRate(euler_.Pitch(), gyro_data_.z());
     const float output = AutoGimbalKinematics::CalculateYawRate(
         pid_yaw_omega_, target_yaw_omega, last_yaw_omega_, yaw_rate, dt_, ff_yaw);
     last_yaw_omega_ = target_yaw_omega;

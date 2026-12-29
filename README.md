@@ -6,6 +6,10 @@
 
 The 1 ms control thread runs either cascaded PID or model-based control with an extended state observer on each axis. Controller selection is fixed at construction across all operating modes, including RELAX. The module generates no identification signals and records no samples.
 
+`AutoGimbal::Solve()` 每拍调用一次 `AutoGimbalKinematics::ComputeEulerRates()`，用横滚角、俯仰角和机体系 Y、Z 轴角速度求出 ZYX 俯仰和偏航欧拉角速度（rad/s）。偏航分母 `cos(pitch)` 的下限为 0.2。PID、`AutoGimbalMbc::Reset(pit_rate, yaw_rate)` 和 `Step()` 共用这组反馈。
+
+Once per tick, `AutoGimbal::Solve()` converts the body Y and Z rates to ZYX pitch and yaw rates (rad/s) using roll and pitch. The yaw denominator `cos(pitch)` has a lower bound of 0.2. Both PID loops and the MBC observer reset and control step use these Euler rates.
+
 在非手动模式且 `CMD::GetAIGimbalStatus()` 为真时，命令为绝对姿态轨迹，包含角度、角速度、角加速度（rad、rad/s、rad/s²）。手动模式对操作量积分，低灵敏度模式使用 0.1 倍输入。两者切换时保留目标和 PID 状态。
 
 In non-manual mode with valid AI gimbal status, the command specifies absolute angles, rates and accelerations (rad, rad/s, rad/s²). Manual inputs integrate into angle targets. Switching between normal and low sensitivity preserves targets and PID state and changes manual input scaling from 1 to 0.1 or back.

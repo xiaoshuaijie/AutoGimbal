@@ -40,10 +40,21 @@ class AutoGimbalKinematics
     return ApplyDriverAntiWindup(pid, integral, feedforward + output);
   }
 
-  /// 将机体 z 轴角速度投影到 yaw。 / Project body z rate onto yaw.
-  static float ProjectYawRate(float pitch_rad, float gyro_z)
+  struct EulerRates
   {
-    return gyro_z / std::max(std::cos(pitch_rad), MIN_COS);
+    float pitch;
+    float yaw;
+  };
+
+  /// 机体系角速度转 ZYX 欧拉角速度 (rad/s)，俯仰接近 ±90° 时限制偏航增益。
+  /// Convert body rates to ZYX Euler rates (rad/s), bounding yaw gain near ±90° pitch.
+  static EulerRates ComputeEulerRates(float roll_rad, float pitch_rad, float gyro_y,
+                                      float gyro_z)
+  {
+    const float sr = std::sin(roll_rad);
+    const float cr = std::cos(roll_rad);
+    const float cp = std::max(std::cos(pitch_rad), MIN_COS);
+    return {gyro_y * cr - gyro_z * sr, (gyro_y * sr + gyro_z * cr) / cp};
   }
 
   /**

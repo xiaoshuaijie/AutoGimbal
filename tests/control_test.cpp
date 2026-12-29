@@ -2,8 +2,10 @@
 #include <cassert>
 #include <cmath>
 #include <limits>
+#include <numbers>
 
 #include "../AutoGimbalGuard.hpp"
+#include "../AutoGimbalKinematics.hpp"
 #include "../AutoGimbalMbc.hpp"
 
 using Model = AutoGimbalMbc;
@@ -39,6 +41,15 @@ static void CheckPid()
   }
 }
 
+static void CheckEulerRates()
+{
+  // A pure yaw rotation on a rolled frame must not feed the pitch controller.
+  constexpr float PI = std::numbers::pi_v<float>;
+  const auto rates = K::ComputeEulerRates(PI / 6, PI / 3, 0.5f, std::sqrt(0.75f));
+  assert(std::abs(rates.pitch) < 1e-6f);
+  assert(std::abs(rates.yaw - 2) < 1e-6f);
+}
+
 static void CheckSelection(bool pitch, bool yaw)
 {
   Model::Param p{};
@@ -54,7 +65,7 @@ static void CheckSelection(bool pitch, bool yaw)
   if (yaw) p.j_yaw0 = 0.03f;
   assert(Model::Valid(p));
   Model m(p);
-  m.Reset(0, 0, 0);
+  m.Reset(0, 0);
   float pit = -0.25f, heading = 0.75f;
   const auto step = [&]()
   {
@@ -80,6 +91,7 @@ int main()
 {
   CheckGuard();
   CheckPid();
+  CheckEulerRates();
   for (bool pitch : {false, true})
     for (bool yaw : {false, true}) CheckSelection(pitch, yaw);
 }

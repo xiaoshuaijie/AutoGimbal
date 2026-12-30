@@ -6,7 +6,7 @@
 /* === MODULE MANIFEST V2 ===
 module_description: 双轴云台，分轴选择串级 PID 或模型控制与扩张状态观测器 / Two-axis gimbal with per-axis cascaded PID or model-based control with ESO
 depends:
-- id: QDU-Robomaster/CMD
+- id: FHU-RoboMaster/CMD
   ref: same-or-dev
 - id: FHU-RoboMaster/Motor
   ref: same-or-dev

@@ -79,9 +79,9 @@ modules:
 
 ## 5. 依赖与硬件 / Dependencies and hardware
 
-依赖 LibXR、`QDU-Robomaster/CMD` 和 `FHU-RoboMaster/Motor`。每台设备只创建一个本模块实例。IMU 需发布带时间戳的姿态及角速度。核对电机状态编码、温度与力矩单位，当前驱动限幅采用 GM6020 的 ±2.223 N·m 和 75 °C 阈值。
+依赖 LibXR、`FHU-RoboMaster/CMD` 和 `FHU-RoboMaster/Motor`。每台设备只创建一个本模块实例。IMU 需发布带时间戳的姿态及角速度。核对电机状态编码、温度与力矩单位，当前驱动限幅采用 GM6020 的 ±2.223 N·m 和 75 °C 阈值。
 
-Requires LibXR, `QDU-Robomaster/CMD` and `FHU-RoboMaster/Motor`. Create one instance per device. Provide timestamped attitude and gyro data. Verify motor state codes, temperature and torque units. The driver model uses GM6020 limits of ±2.223 N·m and a 75 °C threshold.
+Requires LibXR, `FHU-RoboMaster/CMD` and `FHU-RoboMaster/Motor`. Create one instance per device. Provide timestamped attitude and gyro data. Verify motor state codes, temperature and torque units. The driver model uses GM6020 limits of ±2.223 N·m and a 75 °C threshold.
 
 主机测试 / Host tests (set `LIBXR` to the LibXR source directory)
 

@@ -197,6 +197,9 @@ class AutoGimbal
         gyro_topic_name_(param.gyro_topic_name),
         gimbal_cmd_topic_name_(param.gimbal_cmd_topic_name)
   {
+#if GIMBAL_IDENT_SIMPLE
+    InitIdentSimple();
+#endif
     thread_.Create(this, ThreadFunc, "AutoGimbalThread", param.task_stack_depth,
                    param.thread_priority);
     auto relax_callback = LibXR::Callback<uint32_t>::Create(
@@ -286,6 +289,9 @@ class AutoGimbal
       }
 
       gimbal->Update();
+#if GIMBAL_IDENT_SIMPLE
+      gimbal->ApplyLiveParams();
+#endif
       if (gimbal->PrepareControl())
       {
         gimbal->ParseCMD();
@@ -304,8 +310,8 @@ class AutoGimbal
   {
     const auto yaw_status = motor_yaw_->Update();
     const auto pit_status = motor_pit_->Update();
-    motor_feedback_ok_ =
-        yaw_status == LibXR::ErrorCode::OK && pit_status == LibXR::ErrorCode::OK;
+    yaw_feedback_ok_ = yaw_status == LibXR::ErrorCode::OK;
+    pit_feedback_ok_ = pit_status == LibXR::ErrorCode::OK;
     motor_yaw_feedback_ = motor_yaw_->GetFeedback();
     motor_pit_feedback_ = motor_pit_->GetFeedback();
 
@@ -329,6 +335,12 @@ class AutoGimbal
    */
   void ParseCMD()
   {
+#if GIMBAL_IDENT_SIMPLE
+    if (StepIdentSimple())
+    {
+      return;
+    }
+#endif
     const bool manual = cmd_.GetCtrlMode() == CMD::Mode::CMD_OP_CTRL;
     has_analytic_accel_ = !manual && cmd_.GetAIGimbalStatus();
     if (has_analytic_accel_)
@@ -447,6 +459,9 @@ class AutoGimbal
     {
       mbc_.Applied(eff_pit, eff_yaw);
     }
+#if GIMBAL_IDENT_SIMPLE
+    RecordIdentTick(eff_pit, eff_yaw);
+#endif
   }
 
   CMD& cmd_;
@@ -458,7 +473,7 @@ class AutoGimbal
   AutoGimbalGuard feedback_guard_;
   uint64_t period_us_ = 0;
   bool mbc_ready_ = false;
-  bool motor_feedback_ok_ = false;
+  bool yaw_feedback_ok_ = false, pit_feedback_ok_ = false;
   uint64_t euler_timestamp_us_ = 0;
   Motor* motor_yaw_;
   Motor* motor_pit_;
@@ -505,6 +520,9 @@ class AutoGimbal
   volatile float yaw_test_omega_ = 0.0f;
   LibXR::MillisecondTimestamp yaw_test_start_ = 0;
 #endif
+#if GIMBAL_IDENT_SIMPLE
+  AutoGimbalKinematics::EulerRates last_rates_{};
+#endif
   float reverse_flag_ = 1.0f;
   LibXR::MillisecondTimestamp patrol_start_time = 0.0f;
   float dt_ = 0.0f;
@@ -534,7 +552,7 @@ class AutoGimbal
     const bool imu_finite = std::isfinite(euler_.Roll()) &&
                             std::isfinite(euler_.Pitch()) &&
                             std::isfinite(euler_.Yaw()) && std::isfinite(gyro_data_.y());
-    const bool valid = motor_feedback_ok_ && std::isfinite(abs_angle_pit_) &&
+    const bool valid = yaw_feedback_ok_ && pit_feedback_ok_ && std::isfinite(abs_angle_pit_) &&
                        std::isfinite(abs_angle_yaw_) &&
                        std::isfinite(motor_pit_feedback_.temp) &&
                        std::isfinite(motor_yaw_feedback_.temp);
@@ -556,6 +574,9 @@ class AutoGimbal
       motor_pit_->Relax();
     }
     ResetControllers();
+#if GIMBAL_IDENT_SIMPLE
+    OnStopIdentSimple();
+#endif
   }
 
   void ResetControllers()
@@ -633,6 +654,9 @@ class AutoGimbal
   {
     const auto rates = AutoGimbalKinematics::ComputeEulerRates(
         euler_.Roll(), euler_.Pitch(), gyro_data_.y(), gyro_data_.z());
+#if GIMBAL_IDENT_SIMPLE
+    last_rates_ = rates;
+#endif
     const float gravity = -pit_lc_ * sinf(euler_.Pitch() + pit_theta_);
     const auto& mbc = mbc_.GetParam();
     const float pit_error = target_pit_angle - euler_.Pitch();
@@ -758,6 +782,9 @@ class AutoGimbal
     {
       target_pit_cmd_ = 0.0f;
       target_yaw_cmd_ = 0.0f;
+#if GIMBAL_IDENT_SIMPLE
+      ResetIdent(true);
+#endif
       // StopControl() resets the controllers on a normal relaxed tick.
       return;
     }
@@ -769,4 +796,360 @@ class AutoGimbal
       patrol_start_time = LibXR::Timebase::GetMilliseconds();
     }
   }
+#if GIMBAL_IDENT_SIMPLE
+  void InitIdentSimple();
+  void OnStopIdentSimple();
+  void ComputeSafePitchBounds(float& lo, float& hi) const;
+  void ResetIdent(bool flush);
+  bool StepIdentSimple();
+  void ApplyLiveParams();
+  void PublishIdentTelemetry(float eff_pit, float eff_yaw, bool ctrl_ready) const;
+  void RecordIdentTick(float eff_pit, float eff_yaw);
+#endif
 };
+
+#if GIMBAL_IDENT_SIMPLE
+#include <cstddef>
+
+#include "ident_generator.hpp"
+#if defined(__has_include)
+#if __has_include("stm32h7xx.h")
+#include "stm32h7xx.h"
+#endif
+#endif
+
+// 与 gimbal-mbc-ident-pack/fit_gimbal_mbc.py 的 8 列 CSV 完全一致（32 B/样本）
+struct GimbalIdentSample
+{
+  uint32_t t_us;
+  uint32_t active;
+  float pit;
+  float yaw;
+  float gyro_pit;
+  float gyro_yaw;
+  float u_pit;
+  float u_yaw;
+};
+static_assert(sizeof(GimbalIdentSample) == 32);
+
+static constexpr uint32_t kGimbalIdentMaxSamples = 9000;  // 288 KB in AXI SRAM
+
+// 极简 RAM 控制/状态/在线调参结构体（位于非 Cache 的 DTCMRAM，OpenOCD/Ozone 可直接读写）
+struct GimbalIdentCtl
+{
+  // cmd: 0=无, 1=PITCH_SWEEP, 2=PITCH_SINE, 3=YAW_TRAP, 4=STOP/RESET, 5=HOLD_PIT
+  volatile uint32_t cmd;
+  volatile uint32_t decim;       // 采样分频（1=1kHz, 4=250Hz）
+  volatile float speed;          // rad/s
+  volatile float accel;          // rad/s^2
+  volatile float freq_hz;        // Hz
+  volatile float amp;            // rad
+  volatile float pit_center;     // rad
+  volatile float pit_margin;     // 距机械限位安全裕度 (rad)，默认 0.04
+  volatile int32_t cycles;       // 往复/周期次数
+
+  volatile uint32_t active;      // 1=激励运行中, 0=空闲
+  volatile uint32_t count;       // 已记录样本数
+  volatile uint32_t capacity;    // 缓冲区容量 (9000)
+  volatile uint32_t mode;        // 当前 AutoGimbalEvent (0=RELAX, 1=COMMON)
+  volatile uint32_t ready;       // 1=本拍允许控制输出
+  volatile float pit_lo;         // 实测安全 Pitch 下限 (rad)
+  volatile float pit_hi;         // 实测安全 Pitch 上限 (rad)
+  volatile float cur_pit;        // 当前 euler_.Pitch()
+  volatile float cur_yaw;        // 当前 euler_.Yaw()
+  volatile float cur_wpit;       // 当前欧拉 Pitch 角速度 (rad/s)
+  volatile float cur_wyaw;       // 当前欧拉 Yaw 角速度 (rad/s)
+  volatile float cur_gyro_z;     // 原始 gyro_z (rad/s，开 base_tau 前核对同向)
+  volatile float cur_yaw_momega; // motor_yaw.omega (rad/s，开 base_tau 前核对同向)
+  volatile float cur_eff_pit;    // 下发给电机的欧拉系 Pitch 力矩 eff_pit (N·m)
+  volatile float cur_eff_yaw;    // 下发给电机的欧拉系 Yaw 力矩 eff_yaw (N·m)
+
+  // 修改下面参数后写 apply_params=1 生效（无需拨 RELAX）；成功清 0，非法置 2
+  volatile uint32_t apply_params;
+  float pit_lc;
+  float pit_theta;
+  AutoGimbalMbc::Param mbc;
+};
+static_assert(offsetof(GimbalIdentCtl, mbc) == 108);
+static_assert(sizeof(GimbalIdentCtl) == 200);
+
+__attribute__((used)) inline GimbalIdentCtl g_gimbal_ident{};
+#if defined(__arm__) || defined(__thumb__)
+__attribute__((section(".axi_ram.gimbal_ident"), used))
+#else
+__attribute__((used))
+#endif
+alignas(32) inline GimbalIdentSample g_gimbal_ident_buf[kGimbalIdentMaxSamples]{};
+
+namespace detail_gimbal_ident
+{
+inline gimbal_ident::IdentState state{};
+inline float yaw_unwrapped = 0.0f;
+inline uint32_t tick = 0;
+inline bool active = false;
+inline bool was_active = false;
+
+inline void CleanCache(uint32_t count)
+{
+#if defined(__DCACHE_PRESENT) && (__DCACHE_PRESENT == 1U)
+  if (count > 0u)
+  {
+    const uint32_t n = std::min(count, kGimbalIdentMaxSamples);
+    SCB_CleanDCache_by_Addr(reinterpret_cast<uint32_t*>(g_gimbal_ident_buf),
+                            static_cast<int32_t>(n * sizeof(GimbalIdentSample)));
+    __DSB();
+  }
+#else
+  (void)count;
+#endif
+}
+}  // namespace detail_gimbal_ident
+
+inline void AutoGimbal::InitIdentSimple()
+{
+  g_gimbal_ident.capacity = kGimbalIdentMaxSamples;
+  g_gimbal_ident.decim = 1u;
+  g_gimbal_ident.pit_margin = 0.04f;
+  g_gimbal_ident.pit_lc = pit_lc_;
+  g_gimbal_ident.pit_theta = pit_theta_;
+  g_gimbal_ident.mbc = mbc_.GetParam();
+}
+
+inline void AutoGimbal::OnStopIdentSimple()
+{
+  g_gimbal_ident.cmd = 0u;
+  ResetIdent(true);
+  PublishIdentTelemetry(0.0f, 0.0f, false);
+}
+
+inline void AutoGimbal::ComputeSafePitchBounds(float& lo, float& hi) const
+{
+  if (pit_max_angle_ == 0.0f && pit_min_angle_ == 0.0f)
+  {
+    lo = -0.25f;
+    hi = 0.05f;
+    return;
+  }
+  const float diff_min =
+      LibXR::CycleValue<float>(pit_min_angle_) - motor_pit_feedback_.abs_angle;
+  const float diff_max =
+      LibXR::CycleValue<float>(pit_max_angle_) - motor_pit_feedback_.abs_angle;
+  const float b0 = euler_.Pitch() + diff_min / reverse_flag_;
+  const float b1 = euler_.Pitch() + diff_max / reverse_flag_;
+  const float raw_margin = g_gimbal_ident.pit_margin;
+  const float margin = std::clamp(raw_margin, 0.02f, 0.15f);
+  lo = std::min(b0, b1) + margin;
+  hi = std::max(b0, b1) - margin;
+  if (lo > hi)
+  {
+    const float mid = 0.5f * (b0 + b1);
+    lo = mid;
+    hi = mid;
+  }
+}
+
+inline void AutoGimbal::ResetIdent(bool flush)
+{
+  if (detail_gimbal_ident::was_active && flush)
+  {
+    const uint32_t idx = g_gimbal_ident.count;
+    if (idx < kGimbalIdentMaxSamples)
+    {
+      g_gimbal_ident_buf[idx] = {
+          static_cast<uint32_t>(static_cast<uint64_t>(last_online_time_)),
+          0u,
+          euler_.Pitch(),
+          euler_.Yaw(),
+          last_rates_.pitch,
+          last_rates_.yaw,
+          0.0f,
+          0.0f,
+      };
+      g_gimbal_ident.count = idx + 1u;
+    }
+    detail_gimbal_ident::CleanCache(g_gimbal_ident.count);
+  }
+  detail_gimbal_ident::state.Reset();
+  detail_gimbal_ident::active = false;
+  detail_gimbal_ident::was_active = false;
+  g_gimbal_ident.active = 0u;
+}
+
+inline bool AutoGimbal::StepIdentSimple()
+{
+  const uint32_t req = g_gimbal_ident.cmd;
+  if (req != 0u)
+  {
+    g_gimbal_ident.cmd = 0u;
+    float lo = -0.25f, hi = 0.05f;
+    ComputeSafePitchBounds(lo, hi);
+    if (req == 1u || req == 2u || req == 3u)
+    {
+      g_gimbal_ident.count = 0u;
+      g_gimbal_ident.active = 1u;
+      detail_gimbal_ident::tick = 0u;
+      detail_gimbal_ident::was_active = false;
+      detail_gimbal_ident::state.pit_lo = lo;
+      detail_gimbal_ident::state.pit_hi = hi;
+      detail_gimbal_ident::yaw_unwrapped = static_cast<float>(target_yaw_cmd_);
+      if (req == 1u)
+      {
+        target_pit_cmd_ = std::clamp(target_pit_cmd_, lo, hi);
+        detail_gimbal_ident::state.StartPitchSweep(g_gimbal_ident.speed,
+                                                   g_gimbal_ident.cycles, lo, hi);
+      }
+      else if (req == 2u)
+      {
+        detail_gimbal_ident::state.StartPitchSine(g_gimbal_ident.pit_center,
+                                                  g_gimbal_ident.freq_hz,
+                                                  g_gimbal_ident.amp,
+                                                  g_gimbal_ident.cycles, lo, hi);
+      }
+      else
+      {
+        detail_gimbal_ident::state.StartYawTrap(
+            g_gimbal_ident.pit_center, g_gimbal_ident.speed, g_gimbal_ident.accel,
+            g_gimbal_ident.cycles, detail_gimbal_ident::yaw_unwrapped,
+            g_gimbal_ident.amp);
+      }
+    }
+    else if (req == 4u)
+    {
+      ResetIdent(true);
+    }
+    else if (req == 5u)
+    {
+      ResetIdent(true);
+      const float hold_pit = g_gimbal_ident.pit_center;
+      target_pit_cmd_ = std::clamp(hold_pit, lo, hi);
+    }
+  }
+
+  detail_gimbal_ident::active = gimbal_ident::StepIdent(
+      detail_gimbal_ident::state, dt_, target_pit_cmd_,
+      detail_gimbal_ident::yaw_unwrapped);
+  if (detail_gimbal_ident::active)
+  {
+    g_gimbal_ident.active = 1u;
+    ClearDerivatives();
+    has_analytic_accel_ = false;
+    target_yaw_cmd_ = detail_gimbal_ident::yaw_unwrapped;
+    return true;
+  }
+  return false;
+}
+
+inline void AutoGimbal::ApplyLiveParams()
+{
+  if (g_gimbal_ident.apply_params != 1u)
+  {
+    return;
+  }
+  const AutoGimbalMbc::Param next = g_gimbal_ident.mbc;
+  if ((next.enable_pit || next.enable_yaw) && !AutoGimbalMbc::Valid(next))
+  {
+    g_gimbal_ident.apply_params = 2u;
+    return;
+  }
+  const auto prev = mbc_.GetParam();
+  if (std::isfinite(g_gimbal_ident.pit_lc)) pit_lc_ = g_gimbal_ident.pit_lc;
+  if (std::isfinite(g_gimbal_ident.pit_theta)) pit_theta_ = g_gimbal_ident.pit_theta;
+  mbc_.SetParam(next);
+  if ((next.enable_pit && !prev.enable_pit) || (next.enable_yaw && !prev.enable_yaw))
+  {
+    const auto rates = AutoGimbalKinematics::ComputeEulerRates(
+        euler_.Roll(), euler_.Pitch(), gyro_data_.y(), gyro_data_.z());
+    mbc_.Reset(rates.pitch, rates.yaw);
+    mbc_ready_ = true;
+  }
+  if (!next.enable_pit && prev.enable_pit)
+  {
+    pid_pit_angle_.Reset();
+    pid_pit_omega_.Reset();
+    last_pit_omega_ = 0.0f;
+  }
+  if (!next.enable_yaw && prev.enable_yaw)
+  {
+    pid_yaw_angle_.Reset();
+    pid_yaw_omega_.Reset();
+    last_yaw_omega_ = 0.0f;
+  }
+  if (!next.enable_pit && !next.enable_yaw)
+  {
+    mbc_ready_ = false;
+  }
+  g_gimbal_ident.apply_params = 0u;
+}
+
+inline void AutoGimbal::PublishIdentTelemetry(float eff_pit, float eff_yaw,
+                                              bool ctrl_ready) const
+{
+  float lo = -0.25f, hi = 0.05f;
+  ComputeSafePitchBounds(lo, hi);
+  const auto rates = AutoGimbalKinematics::ComputeEulerRates(
+      euler_.Roll(), euler_.Pitch(), gyro_data_.y(), gyro_data_.z());
+  g_gimbal_ident.mode = static_cast<uint32_t>(current_mode_);
+  g_gimbal_ident.ready = ctrl_ready ? 1u : 0u;
+  g_gimbal_ident.pit_lo = lo;
+  g_gimbal_ident.pit_hi = hi;
+  g_gimbal_ident.cur_pit = euler_.Pitch();
+  g_gimbal_ident.cur_yaw = euler_.Yaw();
+  g_gimbal_ident.cur_wpit = rates.pitch;
+  g_gimbal_ident.cur_wyaw = rates.yaw;
+  g_gimbal_ident.cur_gyro_z = gyro_data_.z();
+  g_gimbal_ident.cur_yaw_momega = motor_yaw_feedback_.omega;
+  g_gimbal_ident.cur_eff_pit = eff_pit;
+  g_gimbal_ident.cur_eff_yaw = eff_yaw;
+}
+
+inline void AutoGimbal::RecordIdentTick(float eff_pit, float eff_yaw)
+{
+  PublishIdentTelemetry(eff_pit, eff_yaw, true);
+  const uint32_t raw_decim = g_gimbal_ident.decim;
+  const uint32_t decim = std::max<uint32_t>(1u, raw_decim);
+  if (detail_gimbal_ident::active)
+  {
+    const uint32_t idx = g_gimbal_ident.count;
+    if ((detail_gimbal_ident::tick++ % decim) == 0u && idx < kGimbalIdentMaxSamples)
+    {
+      g_gimbal_ident_buf[idx] = {
+          static_cast<uint32_t>(static_cast<uint64_t>(last_online_time_)),
+          1u,
+          euler_.Pitch(),
+          euler_.Yaw(),
+          last_rates_.pitch,
+          last_rates_.yaw,
+          eff_pit,
+          eff_yaw,
+      };
+      g_gimbal_ident.count = idx + 1u;
+    }
+    detail_gimbal_ident::was_active = true;
+  }
+  else if (detail_gimbal_ident::was_active)
+  {
+    const uint32_t idx = g_gimbal_ident.count;
+    if (idx < kGimbalIdentMaxSamples)
+    {
+      g_gimbal_ident_buf[idx] = {
+          static_cast<uint32_t>(static_cast<uint64_t>(last_online_time_)),
+          0u,
+          euler_.Pitch(),
+          euler_.Yaw(),
+          last_rates_.pitch,
+          last_rates_.yaw,
+          eff_pit,
+          eff_yaw,
+      };
+      g_gimbal_ident.count = idx + 1u;
+    }
+    detail_gimbal_ident::CleanCache(g_gimbal_ident.count);
+    detail_gimbal_ident::was_active = false;
+    g_gimbal_ident.active = 0u;
+  }
+  else
+  {
+    g_gimbal_ident.active = 0u;
+  }
+}
+#endif

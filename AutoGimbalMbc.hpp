@@ -168,6 +168,23 @@ class AutoGimbalMbc
   const Param& GetParam() const { return param_; }
 
   /**
+   * @brief 更换参数；观测器状态保留，关闭 ESO（wo <= 0）时清零扰动估计。
+   *        Replace the parameters; observer state is kept, clearing z2 when wo <= 0.
+   */
+  void SetParam(const Param& param)
+  {
+    param_ = param;
+    if (param_.pit_wo <= 0.0f)
+    {
+      pit_z2_ = 0.0f;
+    }
+    if (param_.yaw_wo <= 0.0f)
+    {
+      yaw_z2_ = 0.0f;
+    }
+  }
+
+  /**
    * @brief 观测器从当前角速度重新开始，扰动估计清零。
    *        Restart the observers from the current rates with zero disturbance estimates.
    *
@@ -359,7 +376,7 @@ class AutoGimbalMbc
     }
   }
 
-  const Param param_;
+  Param param_;
   Terms terms_{};
   float pit_z1_ = 0.0f;
   float pit_z2_ = 0.0f;
